@@ -19,6 +19,7 @@
 #include "presto_cpp/main/types/PrestoToVeloxExpr.h"
 #include "presto_cpp/presto_protocol/connector/hive/HiveConnectorProtocol.h"
 #include "presto_cpp/presto_protocol/connector/iceberg/IcebergConnectorProtocol.h"
+#include "presto_cpp/presto_protocol/connector/tpch/TpchConnectorProtocol.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/encode/Base64.h"
 #include "velox/connectors/hive/HiveConfig.h"
@@ -30,6 +31,7 @@
 #include "velox/connectors/hive/iceberg/IcebergMetadataColumns.h"
 #include "velox/connectors/hive/iceberg/IcebergSplit.h"
 #include "velox/connectors/hive/iceberg/IcebergTableHandle.h"
+#include "velox/connectors/tpch/TpchConnector.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Filter.h"
 
@@ -2099,4 +2101,170 @@ TEST_F(PrestoToVeloxConnectorTest, toVeloxColumnHandleCarriesTypeAttributes) {
   EXPECT_EQ(metadata.timestampUnit, "MICROSECONDS");
   EXPECT_EQ(metadata.structType, "STRUCT");
   EXPECT_TRUE(metadata.required);
+}
+
+namespace {
+using TpchPredicate =
+    protocol::TupleDomain<std::shared_ptr<protocol::ColumnHandle>>;
+
+std::shared_ptr<protocol::tpch::TpchColumnHandle> tpchColumn(
+    const std::string& name,
+    const std::string& type) {
+  auto column = std::make_shared<protocol::tpch::TpchColumnHandle>();
+  column->columnName = name;
+  column->type = type;
+  return column;
+}
+
+// A domain allowing exactly `values` (as the Java TPC-H connector builds it:
+// a union of single-value ranges).
+protocol::Domain discreteDomain(
+    const std::string& type,
+    const std::vector<std::string>& values,
+    bool nullAllowed,
+    memory::MemoryPool* pool) {
+  auto rangeSet = std::make_shared<protocol::SortedRangeSet>();
+  rangeSet->type = type;
+  for (const auto& value : values) {
+    auto block = serializeToBlock(
+        BaseVector::createConstant(VARCHAR(), variant(value), 1, pool), pool);
+    protocol::Range range;
+    range.low.type = type;
+    range.low.valueBlock = block;
+    range.low.bound = protocol::Bound::EXACTLY;
+    range.high = range.low;
+    rangeSet->ranges.push_back(range);
+  }
+  protocol::Domain domain;
+  domain.values = rangeSet;
+  domain.nullAllowed = nullAllowed;
+  return domain;
+}
+
+TpchPredicate tpchPredicate(
+    const std::vector<std::pair<
+        std::shared_ptr<protocol::tpch::TpchColumnHandle>,
+        protocol::Domain>>& columnDomains) {
+  TpchPredicate predicate;
+  predicate.domains = std::make_shared<std::map<
+      std::shared_ptr<protocol::ColumnHandle>,
+      protocol::Domain,
+      protocol::pointerDerefCompare<protocol::ColumnHandle>>>();
+  for (const auto& [column, domain] : columnDomains) {
+    predicate.domains->emplace(column, domain);
+  }
+  return predicate;
+}
+} // namespace
+
+class TpchPrestoToVeloxConnectorTest : public PrestoToVeloxConnectorTest {
+ protected:
+  // Converts a TPC-H table layout the way the worker does for a TableScan.
+  std::unique_ptr<connector::tpch::TpchTableHandle> toVeloxTableHandle(
+      const std::string& tableName,
+      const TpchPredicate& predicate) {
+    auto layout = std::make_shared<protocol::tpch::TpchTableLayoutHandle>();
+    layout->table.tableName = tableName;
+    layout->table.scaleFactor = 1.0;
+    layout->predicate = predicate;
+
+    protocol::TableHandle tableHandle;
+    tableHandle.connectorId = "tpch";
+    tableHandle.connectorTableLayout = layout;
+
+    auto handle = TpchPrestoToVeloxConnector("tpch").toVeloxTableHandle(
+        tableHandle, *exprConverter_, *typeParser_);
+    auto* tpchHandle =
+        dynamic_cast<connector::tpch::TpchTableHandle*>(handle.get());
+    VELOX_CHECK_NOT_NULL(tpchHandle);
+    handle.release();
+    return std::unique_ptr<connector::tpch::TpchTableHandle>(tpchHandle);
+  }
+};
+
+// The coordinator removes `o_orderstatus = 'F'` from the plan and leaves it in
+// the layout, so the scan must apply it.
+TEST_F(TpchPrestoToVeloxConnectorTest, pushedPredicateBecomesFilter) {
+  auto handle = toVeloxTableHandle(
+      "orders",
+      tpchPredicate(
+          {{tpchColumn("o_orderstatus", "varchar(1)"),
+            discreteDomain("varchar(1)", {"F"}, false, pool_.get())}}));
+  EXPECT_EQ(handle->getTable(), tpch::Table::TBL_ORDERS);
+  EXPECT_EQ(handle->getScaleFactor(), 1.0);
+  ASSERT_NE(handle->filterExpression(), nullptr);
+  EXPECT_EQ(
+      handle->filterExpression()->toString(), "in(\"o_orderstatus\",{F})");
+}
+
+TEST_F(TpchPrestoToVeloxConnectorTest, predicatesOnTwoColumnsAreAnded) {
+  auto handle = toVeloxTableHandle(
+      "part",
+      tpchPredicate(
+          {{tpchColumn("p_container", "varchar(10)"),
+            discreteDomain(
+                "varchar(10)", {"LG BOX", "SM CASE"}, false, pool_.get())},
+           {tpchColumn("p_type", "varchar(25)"),
+            discreteDomain(
+                "varchar(25)",
+                {"STANDARD BRUSHED TIN"},
+                false,
+                pool_.get())}}));
+  ASSERT_NE(handle->filterExpression(), nullptr);
+  EXPECT_EQ(
+      handle->filterExpression()->toString(),
+      "and(in(\"p_container\",{LG BOX, SM CASE}),"
+      "in(\"p_type\",{STANDARD BRUSHED TIN}))");
+}
+
+TEST_F(TpchPrestoToVeloxConnectorTest, noPredicateMeansNoFilter) {
+  // TupleDomain.all(): e.g. lineitem, or orders without a status filter.
+  auto handle = toVeloxTableHandle("lineitem", tpchPredicate({}));
+  EXPECT_EQ(handle->filterExpression(), nullptr);
+}
+
+TEST_F(TpchPrestoToVeloxConnectorTest, nonePredicateFiltersEverything) {
+  // TupleDomain.none(), e.g. `o_orderstatus = 'X'`, which no row has.
+  TpchPredicate none;
+  auto handle = toVeloxTableHandle("orders", none);
+  ASSERT_NE(handle->filterExpression(), nullptr);
+  auto constant = std::dynamic_pointer_cast<const core::ConstantTypedExpr>(
+      handle->filterExpression());
+  ASSERT_NE(constant, nullptr);
+  EXPECT_EQ(constant->value(), variant(false));
+}
+
+TEST_F(TpchPrestoToVeloxConnectorTest, nullAllowedAddsIsNull) {
+  auto handle = toVeloxTableHandle(
+      "orders",
+      tpchPredicate(
+          {{tpchColumn("o_orderstatus", "varchar(1)"),
+            discreteDomain("varchar(1)", {"O", "P"}, true, pool_.get())}}));
+  ASSERT_NE(handle->filterExpression(), nullptr);
+  EXPECT_EQ(
+      handle->filterExpression()->toString(),
+      "or(in(\"o_orderstatus\",{O, P}),is_null(\"o_orderstatus\"))");
+}
+
+TEST_F(TpchPrestoToVeloxConnectorTest, rangePredicateIsRejected) {
+  // Not produced by the TPC-H connector today; must fail rather than be
+  // ignored, which would return wrong rows.
+  auto low = serializeToBlock(
+      BaseVector::createConstant(VARCHAR(), variant("F"), 1, pool_.get()),
+      pool_.get());
+  auto high = serializeToBlock(
+      BaseVector::createConstant(VARCHAR(), variant("P"), 1, pool_.get()),
+      pool_.get());
+  auto predicate = tpchPredicate(
+      {{tpchColumn("o_orderstatus", "varchar(1)"),
+        createSingleRangeDomain(
+            "varchar(1)",
+            low,
+            protocol::Bound::EXACTLY,
+            high,
+            protocol::Bound::BELOW,
+            false)}});
+  VELOX_ASSERT_THROW(
+      toVeloxTableHandle("orders", predicate),
+      "only sets of discrete values are supported");
 }

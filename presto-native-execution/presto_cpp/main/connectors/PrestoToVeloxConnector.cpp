@@ -102,6 +102,132 @@ TpchPrestoToVeloxConnector::toVeloxColumnHandle(
       tpchColumn->columnName);
 }
 
+namespace {
+std::shared_ptr<protocol::SpecialFormExpression> makeSpecialForm(
+    protocol::Form form,
+    std::vector<std::shared_ptr<protocol::RowExpression>> arguments) {
+  auto expr = std::make_shared<protocol::SpecialFormExpression>();
+  expr->form = form;
+  expr->returnType = "boolean";
+  expr->arguments = std::move(arguments);
+  return expr;
+}
+
+// Returns the values of a domain that is a set of discrete values. Throws for
+// any other shape (open or multi-value ranges, blacklists), so an unexpected
+// predicate fails the query instead of returning wrong rows.
+std::vector<std::shared_ptr<protocol::RowExpression>> toDiscreteValues(
+    const protocol::tpch::TpchColumnHandle& column,
+    const protocol::ValueSet& valueSet) {
+  std::vector<std::shared_ptr<protocol::RowExpression>> values;
+  auto addValue = [&](const protocol::Block& block) {
+    auto constant = std::make_shared<protocol::ConstantExpression>();
+    constant->type = column.type;
+    constant->valueBlock = block;
+    values.push_back(std::move(constant));
+  };
+
+  if (auto* rangeSet =
+          dynamic_cast<const protocol::SortedRangeSet*>(&valueSet)) {
+    for (const auto& range : rangeSet->ranges) {
+      const bool singleValue = range.low.bound == protocol::Bound::EXACTLY &&
+          range.high.bound == protocol::Bound::EXACTLY &&
+          range.low.valueBlock != nullptr && range.high.valueBlock != nullptr &&
+          range.low.valueBlock->data == range.high.valueBlock->data;
+      VELOX_CHECK(
+          singleValue,
+          "Unsupported TPC-H pushed predicate on column {}: only sets of "
+          "discrete values are supported",
+          column.columnName);
+      addValue(*range.low.valueBlock);
+    }
+    return values;
+  }
+  if (auto* equatable =
+          dynamic_cast<const protocol::EquatableValueSet*>(&valueSet)) {
+    VELOX_CHECK(
+        equatable->whiteList,
+        "Unsupported TPC-H pushed predicate on column {}: excluded values",
+        column.columnName);
+    for (const auto& entry : equatable->entries) {
+      VELOX_CHECK_NOT_NULL(entry.block, "Missing value in TPC-H predicate");
+      addValue(*entry.block);
+    }
+    return values;
+  }
+  VELOX_FAIL(
+      "Unsupported TPC-H pushed predicate value set on column {}",
+      column.columnName);
+}
+
+// The coordinator's TPC-H connector enforces predicates on
+// orders.o_orderstatus, part.p_type and part.p_container itself: it drops them
+// from the plan's filter and passes them in the table layout as a set of
+// allowed values. Turn that layout predicate into a filter for the Velox TPC-H
+// data source. Returns nullptr when the predicate doesn't restrict anything.
+core::TypedExprPtr toTpchFilterExpression(
+    const protocol::TupleDomain<std::shared_ptr<protocol::ColumnHandle>>&
+        predicate,
+    const VeloxExprConverter& exprConverter) {
+  const auto alwaysFalse =
+      std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), variant(false));
+  if (predicate.domains == nullptr) {
+    // TupleDomain.none(): no row can match.
+    return alwaysFalse;
+  }
+
+  std::vector<std::shared_ptr<protocol::RowExpression>> conjuncts;
+  for (const auto& [columnHandle, domain] : *predicate.domains) {
+    auto* column = dynamic_cast<const protocol::tpch::TpchColumnHandle*>(
+        columnHandle.get());
+    VELOX_CHECK_NOT_NULL(
+        column, "Unexpected column handle type {}", columnHandle->_type);
+    VELOX_CHECK_NOT_NULL(domain.values, "Missing value set");
+
+    auto variable = std::make_shared<protocol::VariableReferenceExpression>();
+    variable->name = column->columnName;
+    variable->type = column->type;
+
+    std::vector<std::shared_ptr<protocol::RowExpression>> values;
+    if (auto* allOrNone = dynamic_cast<const protocol::AllOrNoneValueSet*>(
+            domain.values.get())) {
+      if (allOrNone->all) {
+        // Any value is allowed. TPC-H data has no nulls, so a "not null"
+        // restriction is a no-op as well.
+        continue;
+      }
+    } else {
+      values = toDiscreteValues(*column, *domain.values);
+    }
+
+    std::shared_ptr<protocol::RowExpression> conjunct;
+    if (!values.empty()) {
+      values.insert(values.begin(), variable);
+      conjunct = makeSpecialForm(protocol::Form::IN, std::move(values));
+    }
+    if (domain.nullAllowed) {
+      auto isNull = makeSpecialForm(protocol::Form::IS_NULL, {variable});
+      conjunct = conjunct
+          ? makeSpecialForm(protocol::Form::OR, {conjunct, isNull})
+          : isNull;
+    }
+    if (conjunct == nullptr) {
+      // No value and no null allowed.
+      return alwaysFalse;
+    }
+    conjuncts.push_back(std::move(conjunct));
+  }
+
+  if (conjuncts.empty()) {
+    return nullptr;
+  }
+  auto filter = conjuncts.size() == 1
+      ? conjuncts[0]
+      : makeSpecialForm(protocol::Form::AND, std::move(conjuncts));
+  return exprConverter.toVeloxExpr(filter);
+}
+} // namespace
+
 std::unique_ptr<velox::connector::ConnectorTableHandle>
 TpchPrestoToVeloxConnector::toVeloxTableHandle(
     const protocol::TableHandle& tableHandle,
@@ -119,7 +245,8 @@ TpchPrestoToVeloxConnector::toVeloxTableHandle(
   return std::make_unique<connector::tpch::TpchTableHandle>(
       tableHandle.connectorId,
       tpch::fromTableName(tpchLayout->table.tableName),
-      tpchLayout->table.scaleFactor);
+      tpchLayout->table.scaleFactor,
+      toTpchFilterExpression(tpchLayout->predicate, exprConverter));
 }
 
 std::unique_ptr<protocol::ConnectorProtocol>
