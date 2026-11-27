@@ -31,6 +31,7 @@ public class IcebergRestConfig
     private String credential;
     private String token;
     private String scope;
+    private Boolean tokenExchangeEnabled;
     private boolean nestedNamespaceEnabled = true;
     private String basicAuthUsername;
     private String basicAuthPassword;
@@ -133,6 +134,20 @@ public class IcebergRestConfig
     public IcebergRestConfig setScope(String scope)
     {
         this.scope = scope;
+        return this;
+    }
+
+    public Optional<Boolean> getTokenExchangeEnabled()
+    {
+        return Optional.ofNullable(tokenExchangeEnabled);
+    }
+
+    @Config("iceberg.rest.auth.oauth2.token-exchange-enabled")
+    @ConfigDescription("Whether to renew OAUTH2 tokens by token exchange. When false, a new token is requested with the credential. " +
+            "When unset, the Iceberg default applies")
+    public IcebergRestConfig setTokenExchangeEnabled(Boolean tokenExchangeEnabled)
+    {
+        this.tokenExchangeEnabled = tokenExchangeEnabled;
         return this;
     }
 

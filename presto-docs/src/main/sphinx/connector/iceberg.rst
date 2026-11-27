@@ -237,6 +237,18 @@ Property Name                                        Description
                                                      ``iceberg.rest.auth.oauth2.credential``.
                                                      Example: ``PRINCIPAL_ROLE:ALL``
 
+``iceberg.rest.auth.oauth2.token-exchange-enabled``  Whether to renew the OAUTH2 token by token exchange. When ``false``,
+                                                     a new token is requested with ``iceberg.rest.auth.oauth2.credential``
+                                                     instead. If not set, the Iceberg default applies, which uses token
+                                                     exchange.
+                                                     Set to ``false`` for OAUTH2 servers that refuse token exchange, such
+                                                     as Keycloak when standard token exchange is not enabled for the
+                                                     client. Otherwise, once the first token expires, queries on the
+                                                     catalog fail until the coordinator restarts.
+                                                     This property is only applicable when using
+                                                     ``iceberg.rest.auth.oauth2.credential``.
+                                                     Example: ``false``
+
 ``iceberg.rest.auth.basic.username``                 Username for Basic Auth against the REST catalog server
                                                      Example: ``test_user``
 

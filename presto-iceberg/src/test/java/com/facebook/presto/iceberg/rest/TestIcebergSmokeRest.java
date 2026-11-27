@@ -59,6 +59,7 @@ import static org.apache.iceberg.rest.auth.AuthProperties.AUTH_TYPE_BASIC;
 import static org.apache.iceberg.rest.auth.AuthProperties.BASIC_PASSWORD;
 import static org.apache.iceberg.rest.auth.AuthProperties.BASIC_USERNAME;
 import static org.apache.iceberg.rest.auth.OAuth2Properties.OAUTH2_SERVER_URI;
+import static org.apache.iceberg.rest.auth.OAuth2Properties.TOKEN_EXCHANGE_ENABLED;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
 
@@ -188,6 +189,37 @@ public class TestIcebergSmokeRest
         assertNull(properties.get(AUTH_TYPE));
         assertNull(properties.get(BASIC_USERNAME));
         assertNull(properties.get(BASIC_PASSWORD));
+    }
+
+    @Test
+    public void testOauth2TokenExchangeEnabledProperty()
+    {
+        for (boolean tokenExchangeEnabled : new boolean[] {false, true}) {
+            IcebergRestConfig restConfig = new IcebergRestConfig()
+                    .setServerUri(serverUri)
+                    .setAuthenticationType(OAUTH2)
+                    .setCredential("key:secret")
+                    .setTokenExchangeEnabled(tokenExchangeEnabled);
+
+            IcebergRestCatalogFactory catalogFactory = (IcebergRestCatalogFactory) getCatalogFactory(restConfig);
+            Map<String, String> properties = catalogFactory.getCatalogProperties(getSession().toConnectorSession());
+
+            assertEquals(properties.get(TOKEN_EXCHANGE_ENABLED), String.valueOf(tokenExchangeEnabled));
+        }
+    }
+
+    @Test
+    public void testOauth2TokenExchangeEnabledUnsetLeavesPropertyAbsent()
+    {
+        IcebergRestConfig restConfig = new IcebergRestConfig()
+                .setServerUri(serverUri)
+                .setAuthenticationType(OAUTH2)
+                .setCredential("key:secret");
+
+        IcebergRestCatalogFactory catalogFactory = (IcebergRestCatalogFactory) getCatalogFactory(restConfig);
+        Map<String, String> properties = catalogFactory.getCatalogProperties(getSession().toConnectorSession());
+
+        assertNull(properties.get(TOKEN_EXCHANGE_ENABLED));
     }
 
     @Test
