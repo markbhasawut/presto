@@ -76,6 +76,7 @@ import static org.apache.iceberg.rest.auth.OAuth2Properties.JWT_TOKEN_TYPE;
 import static org.apache.iceberg.rest.auth.OAuth2Properties.OAUTH2_SERVER_URI;
 import static org.apache.iceberg.rest.auth.OAuth2Properties.SCOPE;
 import static org.apache.iceberg.rest.auth.OAuth2Properties.TOKEN;
+import static org.apache.iceberg.rest.auth.OAuth2Properties.TOKEN_EXCHANGE_ENABLED;
 
 public class IcebergRestCatalogFactory
         extends IcebergNativeCatalogFactory
@@ -225,6 +226,7 @@ public class IcebergRestCatalogFactory
                 catalogConfig.getCredential().ifPresent(credential -> properties.put(CREDENTIAL, credential));
                 catalogConfig.getToken().ifPresent(token -> properties.put(TOKEN, token));
                 catalogConfig.getScope().ifPresent(scope -> properties.put(SCOPE, scope));
+                catalogConfig.getTokenExchangeEnabled().ifPresent(enabled -> properties.put(TOKEN_EXCHANGE_ENABLED, String.valueOf(enabled)));
             }
             if (type == BASIC) {
                 String basicAuthUsername = catalogConfig.getBasicAuthUsername().orElseThrow(
